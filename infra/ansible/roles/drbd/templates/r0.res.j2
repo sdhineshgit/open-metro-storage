@@ -1,0 +1,32 @@
+resource {{ drbd_resource_name }} {
+  protocol {{ drbd_protocol }};
+
+  on {{ groups['metro_nodes'][0] }} {
+    device {{ drbd_device }};
+    disk {{ drbd_disk }};
+    address {{ hostvars[groups['metro_nodes'][0]]['drbd_ip'] }}:{{ drbd_port }};
+    meta-disk internal;
+  }
+
+  on {{ groups['metro_nodes'][1] }} {
+    device {{ drbd_device }};
+    disk {{ drbd_disk }};
+    address {{ hostvars[groups['metro_nodes'][1]]['drbd_ip'] }}:{{ drbd_port }};
+    meta-disk internal;
+  }
+
+  net {
+    allow-two-primaries no;
+    after-sb-0pri discard-younger-primary;
+    after-sb-1pri discard-secondary;
+    after-sb-2pri disconnect;
+    max-buffers 2048;
+    max-epoch-size 2048;
+  }
+
+  syncer {
+    rate {{ drbd_sync_rate }};
+    verify-alg sha1;
+  }
+}
+

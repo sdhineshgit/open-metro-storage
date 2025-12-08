@@ -1,0 +1,130 @@
+---
+- name: Install pacemaker, corosync, pcs
+  apt:
+    name:
+      - pacemaker
+      - corosync
+      - pcs
+      - fence-agents
+      - fence-agents-ipmilan
+    state: present
+
+- name: Enable and start pcs (pcsd) service if present
+  systemd:
+    name: pcsd
+    state: started
+    enabled: yes
+  ignore_errors: yes
+
+- name: Ensure hacluster user password is set
+  user:
+    name: hacluster
+    password: "{{ pcs_hacluster_pw | password_hash('sha512') }}"
+    update_password: always
+
+- name: Authenticate pcs cluster users (from first node)
+  when: inventory_hostname == groups['metro_nodes'][0]
+  block:
+    - name: Wait for peers to be reachable via SSH
+      wait_for:
+        host: "{{ item }}"
+        port: 22
+        timeout: 30
+      loop: "{{ groups['metro_nodes'] }}"
+
+    - name: pcs cluster auth (non-interactive)
+      command: >
+        pcs cluster auth {{ groups['metro_nodes'] | join(' ') }}
+        -u hacluster -p {{ pcs_hacluster_pw }} --force
+      register: pcs_auth
+      changed_when: "'Authentication successful' in pcs_auth.stdout or pcs_auth.rc == 0"
+      failed_when: pcs_auth.rc != 0
+
+    - name: pcs cluster setup
+      command: pcs cluster setup --name {{ cluster_name }} {{ groups['metro_nodes'] | join(' ') }} -u hacluster -p {{ pcs_hacluster_pw }}
+      register: pcs_setup
+      failed_when: pcs_setup.rc not in [0, 1]
+
+    - name: Start the cluster services on all nodes
+      command: pcs cluster start --all
+      register: pcs_start
+      failed_when: pcs_start.rc not in [0, 1]
+
+    - name: Enable cluster to start at boot
+      command: pcs cluster enable --all
+      register: pcs_enable
+      failed_when: pcs_enable.rc not in [0, 1]
+
+- name: Create DRBD primitive in Pacemaker (on first node)
+  when: inventory_hostname == groups['metro_nodes'][0]
+  block:
+    - name: Create ocf drbd resource
+      command: >
+        pcs resource create drbd-{{ drbd_resource_name }} ocf:linbit:drbd drbd_resource={{ drbd_resource_name }} op monitor interval=15s
+      register: pcs_r_drbd
+      failed_when: pcs_r_drbd.rc != 0 and 'already' not in pcs_r_drbd.stdout
+
+    - name: Create filesystem resource
+      command: >
+        pcs resource create fs-data ocf:heartbeat:Filesystem device="{{ vg_name }}/{{ lv_name }}" directory="{{ fs_mount }}" fstype="{{ fs_type }}" options="noatime" op monitor interval=20s
+      register: pcs_r_fs
+      failed_when: pcs_r_fs.rc != 0 and 'already' not in pcs_r_fs.stdout
+
+    - name: Create VIP resource (example)
+      command: >
+        pcs resource create vip ocf:heartbeat:IPaddr2 ip={{ hostvars[groups['metro_nodes'][0]]['mgmt_ip'] | regex_replace('\\.\\d+$','') }}.254 cidr_netmask=24 op monitor interval=30s
+      register: pcs_r_vip
+      failed_when: pcs_r_vip.rc != 0 and 'already' not in pcs_r_vip.stdout
+      ignore_errors: yes
+
+    - name: Colocate filesystem with drbd (ensure FS only on promoted primary)
+      command: >
+        pcs constraint colocation add fs-data with drbd-{{ drbd_resource_name }} INFINITY with-rsc-role=Started
+      ignore_errors: yes
+
+    - name: Order drbd promote before starting filesystem
+      command: >
+        pcs constraint order promote drbd-{{ drbd_resource_name }} then start fs-data
+      ignore_errors: yes
+
+- name: Wait for pacemaker to settle
+  pause:
+    seconds: 5
+- name: Ensure pcs and qdevice utilities present on witness and nodes (redundant safe guard)
+  apt:
+    name:
+      - pcs
+      - corosync-qdevice
+      - corosync-qnetd
+    state: present
+  ignore_errors: yes
+
+- name: Configure qdevice on witness (pcs qdevice setup) - only on witness host via SSH from first node
+  when: inventory_hostname == groups['metro_nodes'][0]
+  block:
+    - name: Run pcs qdevice setup on witness (model 'net') via SSH
+      command: >
+        ssh -o StrictHostKeyChecking=no {{ hostvars['witness']['ansible_host'] }}
+        "sudo pcs qdevice setup model net --enable --start"
+      register: qdev_setup
+      changed_when: "'initialized' in qdev_setup.stdout or qdev_setup.rc == 0"
+      failed_when: qdev_setup.rc != 0 and 'already' not in qdev_setup.stdout
+      ignore_errors: false
+
+    - name: Wait 2s for qdevice to be available
+      pause:
+        seconds: 2
+
+    - name: Add the qdevice to the cluster (algorithm: ffsplit)
+      command: >
+        pcs quorum device add model net host={{ hostvars['witness']['ansible_host'] }} algorithm=ffsplit
+      register: pcs_qdevice_add
+      failed_when: pcs_qdevice_add.rc not in [0,1]
+      ignore_errors: false
+
+    - name: Verify qdevice status
+      command: pcs qdevice status net --full
+      register: qdevice_status
+      failed_when: qdevice_status.rc != 0
+      changed_when: false
+

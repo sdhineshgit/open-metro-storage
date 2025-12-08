@@ -1,18 +1,26 @@
+# main.py
 from fastapi import FastAPI
-from app.api.routes import health, drbd
+from core.logging import setup_logging, logger
+from core.config import settings
 
-app = FastAPI(
-    title="Open Metro Storage API",
-    version="0.1.0"
-)
+def create_app() -> FastAPI:
+    setup_logging(settings.LOG_LEVEL)
+    logger.info("Starting FastAPI application")
 
-app.include_router(health.router)
-app.include_router(drbd.router)
+    app = FastAPI(
+        title=settings.PROJECT_NAME,
+        version=settings.VERSION,
+        description="Open-source MetroCluster-like system API",
+    )
 
-@app.get("/")
-def root():
-    return {
-        "product": "Open Metro Storage",
-        "status": "running"
-    }
+    # Include routers
+    # app.include_router(api_router)
+
+    @app.get("/health")
+    def health_check():
+        return {"status": "ok", "version": settings.VERSION}
+
+    return app
+
+app = create_app()
 

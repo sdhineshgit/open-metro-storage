@@ -1,0 +1,7 @@
+---
+galaxy_info:
+  author: yourname
+  description: Witness (QNetd) role for Metro cluster
+  license: MIT
+dependencies: []
+

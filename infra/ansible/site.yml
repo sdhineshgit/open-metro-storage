@@ -1,0 +1,16 @@
+- hosts: metro_nodes
+  become: true
+  roles:
+    - common
+    - drbd
+
+- hosts: witness
+  become: true
+  roles:
+    - witness_qnetd
+
+- hosts: metro_nodes
+  become: true
+  roles:
+    - pacemaker
+

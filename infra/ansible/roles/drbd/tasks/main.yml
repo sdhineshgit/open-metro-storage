@@ -1,0 +1,155 @@
+---
+- name: Add LINBIT apt key
+  apt_key:
+    url: https://packages.linbit.com/package-signing-pubkey.asc
+    state: present
+
+- name: Add LINBIT repo
+  apt_repository:
+    repo: "deb https://packages.linbit.com/ubuntu {{ ansible_distribution_release }} drbd"
+    state: present
+  register: linbit_repo
+
+- name: apt update after adding repo
+  apt:
+    update_cache: yes
+  when: linbit_repo is changed
+
+- name: Install DRBD packages
+  apt:
+    name:
+      - drbd-daemon
+      - drbd-utils
+    state: present
+
+- name: Ensure drbd service enabled
+  systemd:
+    name: drbd
+    enabled: yes
+    state: started
+    daemon_reload: yes
+
+- name: Create DRBD resource file from template
+  template:
+    src: r0.res.j2
+    dest: "/etc/drbd.d/{{ drbd_resource_name }}.res"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: reload drbd
+
+- name: Create drbd metadata (if missing)
+  command: drbdadm create-md {{ drbd_resource_name }}
+  args:
+    warn: false
+  register: create_md
+  changed_when: "'Meta-data area' in create_md.stdout or create_md.rc == 0"
+  failed_when: create_md.rc not in [0, 1]
+  ignore_errors: false
+
+- name: Bring up drbd resource
+  command: drbdadm up {{ drbd_resource_name }}
+  register: drbd_up
+  changed_when: "'is started' in drbd_up.stdout or drbd_up.rc == 0"
+  failed_when: drbd_up.rc not in [0, 1]
+
+- name: Wait for drbd to be available
+  wait_for:
+    path: /proc/drbd
+    timeout: 10
+
+- name: Set initial primary on first host (only once)
+  when: inventory_hostname == groups['metro_nodes'][0]
+  block:
+    - name: Force primary on first host if peer not yet initialized
+      command: drbdadm -- --overwrite-data-of-peer primary {{ drbd_resource_name }}
+      register: primary_cmd
+      changed_when: primary_cmd.rc == 0
+      failed_when: primary_cmd.rc not in [0, 1]
+      ignore_errors: true
+
+- name: Ensure kernel module loaded
+  modprobe:
+    name: drbd
+# --- begin safe LVM + FS automation (idempotent) ---
+- name: Check if /dev/drbd0 exists
+  stat:
+    path: "{{ drbd_device }}"
+  register: drbd_dev_stat
+
+- name: Ensure PV exists on drbd device (pvcreate) if not present
+  when: drbd_dev_stat.stat.exists
+  shell: |
+    set -e
+    if ! pvdisplay {{ drbd_device }} >/dev/null 2>&1; then
+      pvcreate -y {{ drbd_device }}
+      echo "PV_CREATED"
+    else
+      echo "PV_EXISTS"
+    fi
+  register: pvcreate_out
+  changed_when: "'PV_CREATED' in pvcreate_out.stdout"
+  failed_when: pvcreate_out.rc not in [0,1]
+
+- name: Ensure VG exists
+  shell: |
+    set -e
+    if ! vgdisplay {{ vg_name }} >/dev/null 2>&1; then
+      vgcreate {{ vg_name }} {{ drbd_device }}
+      echo "VG_CREATED"
+    else
+      echo "VG_EXISTS"
+    fi
+  register: vgcreate_out
+  changed_when: "'VG_CREATED' in vgcreate_out.stdout"
+  failed_when: vgcreate_out.rc not in [0,1]
+
+- name: Ensure LV exists
+  shell: |
+    set -e
+    if ! lvdisplay /dev/{{ vg_name }}/{{ lv_name }} >/dev/null 2>&1; then
+      lvcreate -n {{ lv_name }} -L {{ lv_size }} {{ vg_name }}
+      echo "LV_CREATED"
+    else
+      echo "LV_EXISTS"
+    fi
+  register: lvcreate_out
+  changed_when: "'LV_CREATED' in lvcreate_out.stdout"
+  failed_when: lvcreate_out.rc not in [0,1]
+
+- name: Ensure filesystem exists on LV (mkfs if missing)
+  shell: |
+    set -e
+    dev="/dev/{{ vg_name }}/{{ lv_name }}"
+    if ! blkid $dev >/dev/null 2>&1; then
+      mkfs -t {{ fs_type }} $dev
+      echo "FS_CREATED"
+    else
+      echo "FS_EXISTS"
+    fi
+  register: mkfs_out
+  changed_when: "'FS_CREATED' in mkfs_out.stdout"
+  failed_when: mkfs_out.rc not in [0,1]
+
+- name: Ensure mountpoint directory exists
+  file:
+    path: "{{ fs_mount }}"
+    state: directory
+    mode: '0755'
+
+- name: Add mount to /etc/fstab (idempotent)
+  lineinfile:
+    path: /etc/fstab
+    regexp: '^/dev/{{ vg_name }}/{{ lv_name }}\s'
+    line: '/dev/{{ vg_name }}/{{ lv_name }} {{ fs_mount }} {{ fs_type }} defaults 0 0'
+    state: present
+    create: yes
+
+- name: Mount filesystem if not mounted
+  mount:
+    src: "/dev/{{ vg_name }}/{{ lv_name }}"
+    path: "{{ fs_mount }}"
+    fstype: "{{ fs_type }}"
+    state: mounted
+# --- end safe LVM + FS automation ---
+

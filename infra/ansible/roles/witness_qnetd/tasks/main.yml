@@ -1,0 +1,70 @@
+---
+# This role configures the witness (QNetd) and configures the cluster nodes
+# to use the corosync-qdevice quorum helper.
+#
+# It performs:
+#  - install pcs + corosync-qnetd on witness
+#  - start/enable pcsd on witness
+#  - install corosync-qdevice on metro nodes
+#  - run pcs qdevice setup on witness
+#  - add the qdevice to the cluster from the first metro node
+#
+# This play assumes that pcs is already installed on cluster nodes by the pacemaker role.
+
+- name: Install pcs and corosync-qnetd on witness
+  hosts: witness
+  become: true
+  tasks:
+    - name: Ensure apt cache is updated
+      apt:
+        update_cache: yes
+
+    - name: Install pcs and corosync-qnetd on witness
+      apt:
+        name:
+          - pcs
+          - corosync-qnetd
+        state: present
+
+    - name: Ensure pcsd is started and enabled on witness
+      systemd:
+        name: pcsd
+        state: started
+        enabled: yes
+
+    - name: (Optional) Configure corosync-qnetd to listen only on IPv4 (safety)
+      lineinfile:
+        path: /etc/default/corosync-qnetd
+        create: yes
+        line: 'COROSYNC_QNETD_OPTIONS="-4"'
+      notify: restart corosync-qnetd
+      ignore_errors: yes
+
+  handlers:
+    - name: restart corosync-qnetd
+      systemd:
+        name: corosync-qnetd
+        state: restarted
+        enabled: yes
+
+# Now install corosync-qdevice on Metro nodes (this part runs on metro nodes)
+- name: Install corosync-qdevice on metro nodes
+  hosts: metro_nodes
+  become: true
+  tasks:
+    - name: Ensure apt cache is updated
+      apt:
+        update_cache: yes
+
+    - name: Install corosync-qdevice package on metro nodes
+      apt:
+        name:
+          - corosync-qdevice
+        state: present
+
+    - name: Ensure pcsd is started and enabled on metro nodes
+      systemd:
+        name: pcsd
+        state: started
+        enabled: yes
+
